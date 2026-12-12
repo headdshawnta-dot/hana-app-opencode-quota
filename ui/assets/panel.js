@@ -8,6 +8,7 @@ const speedEl = document.getElementById('speed');
 
 const REFRESH_MS = 5 * 60_000;
 const SPEED_MS = 1000;
+const SNAPSHOT_KEY = 'quota:snapshot:v1';
 
 const TITLES = {
   NO_KEY: '还没配钥匙',
@@ -41,12 +42,17 @@ function shortCountdown(seconds) {
   return `${seconds}s`;
 }
 
-function formatClock(iso) {
+function clockOf(iso) {
   const t = Date.parse(iso);
-  if (!Number.isFinite(t)) return '—';
+  if (!Number.isFinite(t)) return null;
   const dt = new Date(t);
   const pad = (n) => String(n).padStart(2, '0');
-  return `${pad(dt.getHours())}:${pad(dt.getMinutes())} 更新`;
+  return `${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+}
+
+function formatClock(iso) {
+  const clock = clockOf(iso);
+  return clock ? `${clock} 更新` : '—';
 }
 
 function buildRow(win, sectionId) {
@@ -128,12 +134,19 @@ function buildSection(section) {
   return block;
 }
 
-function render(result) {
+function render(result, options = {}) {
+  const stale = options.stale === true;
   state = result;
+  document.body.classList.toggle('stale', stale);
   sectionsEl.replaceChildren(...result.sections.map(buildSection));
 
   const all = result.sections.filter((s) => s.ok).flatMap((s) => s.windows);
-  if (all.length === 0) {
+  if (stale) {
+    const clock = result.fetchedAt ? clockOf(result.fetchedAt) : null;
+    subEl.textContent = clock
+      ? `卡片会话过期了，下面是 ${clock} 那一次读数。重开这张卡片恢复实时。`
+      : '卡片会话过期了，下面是最后一次读数。重开这张卡片恢复实时。';
+  } else if (all.length === 0) {
     subEl.textContent = '两段都没取到数，下面写的是原因。';
   } else {
     const tight = all.reduce((a, b) => (b.percent > a.percent ? b : a));
@@ -145,7 +158,11 @@ function render(result) {
           : `都在安全区内，最紧的${tight.label}才 ${tight.percent}%`;
   }
 
-  stampEl.textContent = result.fetchedAt ? formatClock(result.fetchedAt) : '—';
+  stampEl.textContent = stale
+    ? `${result.fetchedAt ? clockOf(result.fetchedAt) ?? '—' : '—'} 的读数 · 已停止更新`
+    : result.fetchedAt
+      ? formatClock(result.fetchedAt)
+      : '—';
   startTicking();
 }
 
@@ -246,6 +263,16 @@ function fatal(code, message) {
   };
 }
 
+async function readSnapshot() {
+  try {
+    const raw = await hana.storage.global.get(SNAPSHOT_KEY);
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.sections)) return null;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
 async function load() {
   if (inFlight) return;
   inFlight = true;
@@ -254,10 +281,15 @@ async function load() {
     const res = await hana.api.fetch('/quota', { headers: { Accept: 'application/json' } });
     if (!res.ok) {
       if (res.status === 403) {
+        const snapshot = await readSnapshot();
+        if (snapshot) {
+          render(snapshot, { stale: true });
+          return;
+        }
         render(
           fatal(
             'SURFACE_EXPIRED',
-            '这张卡片和后台之间的会话过期了（挂太久会出现）。关掉卡片重新打开，或重载应用即可恢复。',
+            '这张卡片和后台之间的会话过期了（挂太久会出现），也没有留下上次的读数。关掉卡片重新打开，或重载应用即可恢复。',
           ),
         );
         return;

@@ -175,6 +175,9 @@ main {
   font-variant-numeric: tabular-nums;
 }
 
+/* 卡片会话过期，显示的是最后一次读数：页脚标黄，提醒这不是实时数 */
+body.stale .foot { color: var(--warn); }
+
 /* 输出速度 */
 .speed {
   border: 1px solid var(--line);

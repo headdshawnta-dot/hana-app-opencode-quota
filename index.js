@@ -3,6 +3,8 @@ import { defineApp } from "./sdk/app-contract/server-client.js";
 const OPENCODE_USAGE_URL = "https://opencode.ai/zen/go/v1/usage";
 const CC_API_BASE = "https://api.commandcode.ai";
 
+const SNAPSHOT_KEY = "quota:snapshot:v1";
+
 const OPENCODE_LABELS = { rolling: "5 小时", weekly: "本周", monthly: "本月" };
 const OPENCODE_NOTES = {
   rolling: "滚动 5 小时窗口，用满会直接卡住",
@@ -353,6 +355,30 @@ async function fetchAll(sdk) {
   sections.push(await fetchOpencode(sdk, nowMs, warn, danger));
   sections.push(await fetchCommandCode(sdk, nowMs, warn, danger));
   return { ok: true, sections, fetchedAt: new Date(nowMs).toISOString() };
+}
+
+/**
+ * 卡片 iframe 的 surface 票据由宿主签发、12 小时后到期，过期后卡片请求 route 只会拿到 403。
+ * 把最近一次成功的读数留在应用存储里：那条通道由宿主以 owner 身份代发，不经过这张票，
+ * 卡片过期后还能拿它顶一阵，而不是整页变成错误。
+ */
+function saveSnapshot(sdk, result) {
+  const sections = Array.isArray(result?.sections) ? result.sections : [];
+  if (!sections.some((section) => section?.ok)) return;
+  try {
+    sdk.storage.global.set(SNAPSHOT_KEY, {
+      schema: 1,
+      sections,
+      fetchedAt: result.fetchedAt,
+      storedAt: new Date().toISOString(),
+    });
+  } catch (error) {
+    try {
+      void sdk.logger.debug("quota snapshot not saved: " + (error?.message ?? String(error)));
+    } catch {
+      // 存储写不进去不影响这次读数本身
+    }
+  }
 }
 
 function formatDuration(seconds) {
@@ -728,7 +754,11 @@ export default defineApp(async (sdk) => {
   speed.attach();
 
   await sdk.routes.register((app) => {
-    app.get("/quota", async (c) => c.json(await fetchAll(sdk)));
+    app.get("/quota", async (c) => {
+      const result = await fetchAll(sdk);
+      saveSnapshot(sdk, result);
+      return c.json(result);
+    });
     app.get("/speed", (c) => c.json(speed.snapshot()));
   });
 
@@ -740,6 +770,7 @@ export default defineApp(async (sdk) => {
     sessionPermission: { readOnly: true },
     execute: async () => {
       const result = await fetchAll(sdk);
+      saveSnapshot(sdk, result);
       const text = result.sections.map(sectionText).join("\n");
       return { content: [{ type: "text", text }], metadata: result };
     },
