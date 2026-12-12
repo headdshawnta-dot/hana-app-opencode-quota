@@ -9,6 +9,7 @@ const speedEl = document.getElementById('speed');
 const REFRESH_MS = 5 * 60_000;
 const SPEED_MS = 1000;
 const SNAPSHOT_KEY = 'quota:snapshot:v1';
+const REFRESH_REQUEST_KEY = 'quota:refresh-request';
 
 const TITLES = {
   NO_KEY: '还没配钥匙',
@@ -144,8 +145,8 @@ function render(result, options = {}) {
   if (stale) {
     const clock = result.fetchedAt ? clockOf(result.fetchedAt) : null;
     subEl.textContent = clock
-      ? `卡片会话过期了，下面是 ${clock} 那一次读数。重开这张卡片恢复实时。`
-      : '卡片会话过期了，下面是最后一次读数。重开这张卡片恢复实时。';
+      ? `实时通道过期了，下面是 ${clock} 的读数。关掉卡片再打开，或者重载应用能恢复实时。`
+      : '实时通道过期了，下面是最后一次读数。关掉卡片再打开，或者重载应用能恢复实时。';
   } else if (all.length === 0) {
     subEl.textContent = '两段都没取到数，下面写的是原因。';
   } else {
@@ -158,8 +159,10 @@ function render(result, options = {}) {
           : `都在安全区内，最紧的${tight.label}才 ${tight.percent}%`;
   }
 
+  const age = result.fetchedAt ? Date.now() - Date.parse(result.fetchedAt) : NaN;
+  const justRefreshed = Number.isFinite(age) && age < 180_000;
   stampEl.textContent = stale
-    ? `${result.fetchedAt ? clockOf(result.fetchedAt) ?? '—' : '—'} 的读数 · 已停止更新`
+    ? `${result.fetchedAt ? clockOf(result.fetchedAt) ?? '—' : '—'} 的读数 · ${justRefreshed ? '后台补给' : '已停止更新'}`
     : result.fetchedAt
       ? formatClock(result.fetchedAt)
       : '—';
@@ -273,6 +276,28 @@ async function readSnapshot() {
   }
 }
 
+/**
+ * 票据过期打不进 route，但存储通道还在：写一个请求键，后端的监听会去取一次数
+ * 并把新快照落下，这里隔几秒读回来看有没有变新。
+ */
+async function refreshThroughSnapshot(previous) {
+  try {
+    await hana.storage.global.set(REFRESH_REQUEST_KEY, { at: Date.now() });
+  } catch {
+    return;
+  }
+  if (document.visibilityState !== 'visible') return;
+  const before = previous?.fetchedAt ?? null;
+  for (const wait of [800, 1600, 2800]) {
+    await new Promise((resolve) => setTimeout(resolve, wait));
+    const fresh = await readSnapshot();
+    if (!fresh) continue;
+    if (before && fresh.fetchedAt === before) continue;
+    render(fresh, { stale: true });
+    return;
+  }
+}
+
 async function load() {
   if (inFlight) return;
   inFlight = true;
@@ -284,14 +309,15 @@ async function load() {
         const snapshot = await readSnapshot();
         if (snapshot) {
           render(snapshot, { stale: true });
-          return;
+        } else {
+          render(
+            fatal(
+              'SURFACE_EXPIRED',
+              '这张卡片和后台之间的会话过期了（挂太久会出现），也没有留下上次的读数。关掉卡片重新打开，或重载应用即可恢复。',
+            ),
+          );
         }
-        render(
-          fatal(
-            'SURFACE_EXPIRED',
-            '这张卡片和后台之间的会话过期了（挂太久会出现），也没有留下上次的读数。关掉卡片重新打开，或重载应用即可恢复。',
-          ),
-        );
+        void refreshThroughSnapshot(snapshot);
         return;
       }
       render(fatal('HTTP_' + res.status, '本地后端没响应这个请求（' + res.status + '）。'));

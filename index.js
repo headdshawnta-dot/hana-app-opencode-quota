@@ -4,6 +4,8 @@ const OPENCODE_USAGE_URL = "https://opencode.ai/zen/go/v1/usage";
 const CC_API_BASE = "https://api.commandcode.ai";
 
 const SNAPSHOT_KEY = "quota:snapshot:v1";
+const SNAPSHOT_REQUEST_KEY = "quota:refresh-request";
+const SNAPSHOT_MIN_GAP_MS = 60 * 1000;
 
 const OPENCODE_LABELS = { rolling: "5 小时", weekly: "本周", monthly: "本月" };
 const OPENCODE_NOTES = {
@@ -753,9 +755,53 @@ export default defineApp(async (sdk) => {
   const speed = createSpeedMeter(sdk);
   speed.attach();
 
+  let lastQuotaFetchAt = 0;
+  let quotaFetch = null;
+
+  /**
+   * 卡片票据过期后打不进来 route，但存储通道不受票据影响：
+   * 卡片写一个请求键，这里听到就去取一次数、把新快照落下。
+   * 60 秒内不重复打外部接口，几张卡片同时要也只算一次。
+   */
+  function refreshThroughSnapshot() {
+    if (quotaFetch) return quotaFetch;
+    if (Date.now() - lastQuotaFetchAt < SNAPSHOT_MIN_GAP_MS) return Promise.resolve(null);
+    quotaFetch = (async () => {
+      try {
+        const result = await fetchAll(sdk);
+        lastQuotaFetchAt = Date.now();
+        saveSnapshot(sdk, result);
+        return result;
+      } catch (error) {
+        try {
+          void sdk.logger.debug("quota snapshot refresh failed: " + (error?.message ?? String(error)));
+        } catch {
+          // 日志不通也不能让刷新自己抛错
+        }
+        return null;
+      } finally {
+        quotaFetch = null;
+      }
+    })();
+    return quotaFetch;
+  }
+
+  try {
+    sdk.storage.global.onChanged((keys) => {
+      if (Array.isArray(keys) && keys.includes(SNAPSHOT_REQUEST_KEY)) void refreshThroughSnapshot();
+    });
+  } catch (error) {
+    try {
+      void sdk.logger.debug("quota refresh listener unavailable: " + (error?.message ?? String(error)));
+    } catch {
+      // 没有监听就退回到只靠卡片自己的请求
+    }
+  }
+
   await sdk.routes.register((app) => {
     app.get("/quota", async (c) => {
       const result = await fetchAll(sdk);
+      lastQuotaFetchAt = Date.now();
       saveSnapshot(sdk, result);
       return c.json(result);
     });
@@ -770,6 +816,7 @@ export default defineApp(async (sdk) => {
     sessionPermission: { readOnly: true },
     execute: async () => {
       const result = await fetchAll(sdk);
+      lastQuotaFetchAt = Date.now();
       saveSnapshot(sdk, result);
       const text = result.sections.map(sectionText).join("\n");
       return { content: [{ type: "text", text }], metadata: result };
