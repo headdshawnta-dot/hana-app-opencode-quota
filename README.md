@@ -4,6 +4,8 @@
 
 ![cover](ui/assets/cover.svg)
 
+![卡片界面](docs/screenshot-card.png)
+
 ## 支持的服务
 
 | 服务 | 额度窗口 | 额外信息 |
