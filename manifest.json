@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "opencode-quota",
   "name": "API 额度",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "description": "一页看清 OpenCode Go 与 Command Code 两家 AI 编码服务的额度用量、重置倒计时和剩余余额，并在额度下面显示当前模型的输出速度。",
   "entry": "index.js",
   "capabilities": [
