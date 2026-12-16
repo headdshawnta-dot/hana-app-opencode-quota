@@ -10,6 +10,8 @@ const REFRESH_MS = 5 * 60_000;
 const SPEED_MS = 1000;
 const SNAPSHOT_KEY = 'quota:snapshot:v1';
 const REFRESH_REQUEST_KEY = 'quota:refresh-request';
+/** 快照比这个旧就请后台补一次数，别让存储通道自己空转。 */
+const SNAPSHOT_REFRESH_MS = 4 * 60_000;
 
 const TITLES = {
   NO_KEY: '还没配钥匙',
@@ -26,9 +28,12 @@ const TITLES = {
 };
 
 let state = null;
+let lastGood = null;
 let ticking = null;
 let pollTimer = null;
 let inFlight = false;
+/** 票据过期一次就再也回不来（宿主不会给同一个 iframe 换票），之后只走应用存储。 */
+let ticketLost = false;
 
 /** 倒计时压成缩写：3天23h / 1h39m / 42m，仪表盘不该写成句子。 */
 function shortCountdown(seconds) {
@@ -135,9 +140,21 @@ function buildSection(section) {
   return block;
 }
 
+/** 只留最后一次真读数：票据断了又没快照时，拿它顶着比整页报错强。 */
+function rememberGood(result) {
+  const sections = Array.isArray(result?.sections) ? result.sections : [];
+  if (!sections.some((section) => section?.ok)) return;
+  const prev = lastGood?.fetchedAt ? Date.parse(lastGood.fetchedAt) : NaN;
+  const next = result.fetchedAt ? Date.parse(result.fetchedAt) : NaN;
+  if (Number.isFinite(prev) && Number.isFinite(next) && next < prev) return;
+  lastGood = result;
+}
+
 function render(result, options = {}) {
   const stale = options.stale === true;
+  if (!result || !Array.isArray(result.sections)) return;
   state = result;
+  rememberGood(result);
   document.body.classList.toggle('stale', stale);
   sectionsEl.replaceChildren(...result.sections.map(buildSection));
 
@@ -145,8 +162,8 @@ function render(result, options = {}) {
   if (stale) {
     const clock = result.fetchedAt ? clockOf(result.fetchedAt) : null;
     subEl.textContent = clock
-      ? `实时通道过期了，下面是 ${clock} 的读数。关掉卡片再打开，或者重载应用能恢复实时。`
-      : '实时通道过期了，下面是最后一次读数。关掉卡片再打开，或者重载应用能恢复实时。';
+      ? `实时通道过期了，下面是 ${clock} 的读数，后台会经存储通道接着补。关掉卡片再打开能恢复实时。`
+      : '实时通道过期了，下面是最后一次读数，后台会经存储通道接着补。关掉卡片再打开能恢复实时。';
   } else if (all.length === 0) {
     subEl.textContent = '两段都没取到数，下面写的是原因。';
   } else {
@@ -161,8 +178,9 @@ function render(result, options = {}) {
 
   const age = result.fetchedAt ? Date.now() - Date.parse(result.fetchedAt) : NaN;
   const justRefreshed = Number.isFinite(age) && age < 180_000;
+  if (typeof options.sub === 'string') subEl.textContent = options.sub;
   stampEl.textContent = stale
-    ? `${result.fetchedAt ? clockOf(result.fetchedAt) ?? '—' : '—'} 的读数 · ${justRefreshed ? '后台补给' : '已停止更新'}`
+    ? `${result.fetchedAt ? clockOf(result.fetchedAt) ?? '—' : '—'} 的读数 · ${justRefreshed ? '后台补给' : '读数偏旧'}`
     : result.fetchedAt
       ? formatClock(result.fetchedAt)
       : '—';
@@ -233,6 +251,8 @@ function renderSpeed(snap) {
 }
 
 async function loadSpeed() {
+  // 票据断了这一路也是 403，一秒一次白打，直接停。
+  if (ticketLost) return;
   try {
     const res = await hana.api.fetch('/speed', { headers: { Accept: 'application/json' } });
     if (!res.ok) return;
@@ -266,29 +286,61 @@ function fatal(code, message) {
   };
 }
 
+/**
+ * 宿主回的存储读数是 { key, value } 包了一层的，真正的内容在 value 里。
+ * 早先直接当快照用，等于永远读不到，过期后的回落通道一直没生效。
+ */
+function snapshotPayload(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const value = 'value' in raw ? raw.value : raw;
+  if (!value || typeof value !== 'object' || !Array.isArray(value.sections)) return null;
+  return value;
+}
+
 async function readSnapshot() {
   try {
-    const raw = await hana.storage.global.get(SNAPSHOT_KEY);
-    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.sections)) return null;
-    return raw;
+    return snapshotPayload(await hana.storage.global.get(SNAPSHOT_KEY));
   } catch {
     return null;
   }
 }
 
-/**
- * 票据过期打不进 route，但存储通道还在：写一个请求键，后端的监听会去取一次数
- * 并把新快照落下，这里隔几秒读回来看有没有变新。
- */
-async function refreshThroughSnapshot(previous) {
+async function requestBackendRefresh() {
   try {
     await hana.storage.global.set(REFRESH_REQUEST_KEY, { at: Date.now() });
+    return true;
   } catch {
-    return;
+    return false;
   }
+}
+
+function snapshotAge(snapshot) {
+  const t = snapshot?.fetchedAt ? Date.parse(snapshot.fetchedAt) : NaN;
+  return Number.isFinite(t) ? Date.now() - t : Infinity;
+}
+
+/** 读到新快照就画出来；没有更新的就什么都不动，别把已有的读数刷没。 */
+async function pullSnapshot() {
+  const snapshot = await readSnapshot();
+  if (!snapshot) return null;
+  const shown = state?.fetchedAt ?? null;
+  if (shown && snapshot.fetchedAt === shown) return snapshot;
+  render(snapshot, { stale: true });
+  return snapshot;
+}
+
+/**
+ * 票据断了之后的唯一通路：先画手上有的读数，再请后台补一次数，等它把新快照落下。
+ * 后端的存储监听会去取数（60 秒内不重复打外部接口），卡片这边只管读回来看。
+ */
+async function loadThroughSnapshot() {
+  const snapshot = (await pullSnapshot()) ?? lastGood ?? null;
+  if (snapshot) render(snapshot, { stale: true });
+  if (snapshotAge(snapshot) < SNAPSHOT_REFRESH_MS) return;
+  const before = snapshot?.fetchedAt ?? null;
+  if (!(await requestBackendRefresh())) return;
   if (document.visibilityState !== 'visible') return;
-  const before = previous?.fetchedAt ?? null;
-  for (const wait of [800, 1600, 2800]) {
+  for (const wait of [900, 1500, 2200, 3000, 4000]) {
     await new Promise((resolve) => setTimeout(resolve, wait));
     const fresh = await readSnapshot();
     if (!fresh) continue;
@@ -303,21 +355,24 @@ async function load() {
   inFlight = true;
   refreshBtn.disabled = true;
   try {
+    if (ticketLost) {
+      await loadThroughSnapshot();
+      return;
+    }
     const res = await hana.api.fetch('/quota', { headers: { Accept: 'application/json' } });
     if (!res.ok) {
       if (res.status === 403) {
-        const snapshot = await readSnapshot();
-        if (snapshot) {
-          render(snapshot, { stale: true });
-        } else {
+        ticketLost = true;
+        await loadThroughSnapshot();
+        if (!state || !Array.isArray(state.sections) || !state.sections.some((s) => s.ok)) {
           render(
             fatal(
               'SURFACE_EXPIRED',
-              '这张卡片和后台之间的会话过期了（挂太久会出现），也没有留下上次的读数。关掉卡片重新打开，或重载应用即可恢复。',
+              '这张卡片和后台之间的票据过期了，应用存储里也还没落下过读数。关掉卡片重新打开即可恢复。',
             ),
+            { sub: '卡片和后台的票据断了，正在经存储通道等一次补给；等不到就关掉卡片重新打开。' },
           );
         }
-        void refreshThroughSnapshot(snapshot);
         return;
       }
       render(fatal('HTTP_' + res.status, '本地后端没响应这个请求（' + res.status + '）。'));
@@ -346,6 +401,17 @@ document.addEventListener('visibilitychange', () => {
     loadSpeed();
   }
 });
+
+// 票据断了以后，后台把新快照写下来这一刻就是最好的更新时机，不用等下一轮轮询。
+try {
+  hana.storage.global.onChanged((keys) => {
+    if (!ticketLost) return;
+    if (!Array.isArray(keys) || !keys.includes(SNAPSHOT_KEY)) return;
+    void pullSnapshot();
+  });
+} catch {
+  // 订阅不上就靠轮询
+}
 
 await hana.ready();
 await load();
